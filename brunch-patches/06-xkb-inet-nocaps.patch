@@ -1,0 +1,47 @@
+--- usr/share/X11/xkb/symbols/inet.orig
++++ usr/share/X11/xkb/symbols/inet
+@@ -1904,7 +1904,7 @@
+         key <DOWN> {    [ Down, Down, Next, Down ] };
+         key <LEFT> {    [ Left, Left, Home, Left ] };
+         key <RGHT> {    [ Right, Right, End, Right ] };
+-        key <LWIN> {    [ Super_L, Super_L, Caps_Lock, Super_L ] };
++        key <LWIN> {    [ Super_L, Super_L, Super_L, Super_L ] };
+ };
+ 
+ partial alphanumeric_keys
+--- usr/share/X11/xkb/types/basic.orig
++++ usr/share/X11/xkb/types/basic
+@@ -20,11 +20,10 @@
+     };
+ 
+     type "ALPHABETIC" {
+-	modifiers = Shift+Lock;
++	modifiers = Shift;
+ 	map[Shift] = Level2;
+-	map[Lock] = Level2;
+ 	level_name[Level1] = "Base";
+ 	level_name[Level2] = "Caps";
+     };
+ 
+ };
+--- usr/share/X11/xkb/compat/caps.orig
++++ usr/share/X11/xkb/compat/caps
+@@ -6,6 +6,6 @@
+     // This should not have any compatibility issues when used together with
+     // other layouts which don't utilize this capability.
+     interpret Caps_Lock {
+-        action = LockMods(modifiers = Lock);
++        action = NoAction();
+     };
+ };
+--- usr/share/X11/xkb/symbols/pc.orig
++++ usr/share/X11/xkb/symbols/pc
+@@ -33,7 +33,7 @@
+ 
+     // Beginning of modifier mappings.
+     modifier_map Shift  { Shift_L, Shift_R };
+-    modifier_map Lock   { Caps_Lock };
++    // modifier_map Lock   { Caps_Lock };
+     modifier_map Control{ Control_L, Control_R };
+     modifier_map Mod2   { Num_Lock };
+     // Use <CAPS> as Mod3. The Mod3Mask mask will be remapped to ControlMask,

@@ -1,0 +1,26 @@
+--- patches/82-features.sh.orig
++++ patches/82-features.sh
+@@ -77,15 +77,20 @@
+ mkdir -p "${ROOT}/etc"
+ 
+ TMP_FILE=$(mktemp "${ROOT}/etc/.chrome_dev.conf.tmp.XXXXXX")
++PRESERVED_BLOCKS=""
++if [ -f "$CHROME_DEV" ] && [ ! -L "$CHROME_DEV" ]; then
++    PRESERVED_BLOCKS=$(awk '/^# --- PATCH0[1-9]_[A-Z0-9_]+_START ---$/ { keep=1 } keep { print } /^# --- PATCH0[1-9]_[A-Z0-9_]+_END ---$/ { keep=0 }' "$CHROME_DEV")
++fi
+ if {
+     printf '%s\n' '--ash-debug-shortcuts'
+     printf '%s\n' '--gpu-sandbox-failures-fatal=no'
+-    printf '%s\n' '--enable-hardware-overlays="single-fullscreen,single-on-top"'
++    printf '%s\n' '--enable-hardware-overlays=single-fullscreen,single-on-top'
+     if [ "$acpi_power_button" -eq 1 ]; then
+         printf '%s\n' '--aura-legacy-power-button'
+-    else
+-        printf '%s\n' '--force-tablet-power-button'
+     fi
++    if [ -n "$PRESERVED_BLOCKS" ]; then
++        printf '%s\n' "$PRESERVED_BLOCKS"
++    fi
+ } > "$TMP_FILE" && chmod 0644 "$TMP_FILE" && mv -f "$TMP_FILE" "$CHROME_DEV"; then
+     TMP_FILE=""
+     set_selinux_ctx "$CHROME_DEV" "${ROOT}/etc/hosts" "u:object_r:cros_system_file:s0"

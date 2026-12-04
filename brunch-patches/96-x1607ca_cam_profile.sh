@@ -1,0 +1,1173 @@
+#!/bin/sh
+# Install cros-camera-ctrl configuration, pure POSIX sh controller + static V4L2/inotify helper, and Upstart job.
+
+set -eu
+(set -o pipefail) 2>/dev/null && set -o pipefail
+umask 022
+
+if [ -n "${TARGET_ROOT:-}" ]; then
+    ROOT="${TARGET_ROOT%/}"
+    if [ "$TARGET_ROOT" = "/" ]; then
+        LIVE="${BRUNCH_LIVE:-1}"
+    else
+        LIVE="${BRUNCH_LIVE:-0}"
+    fi
+elif [ -d /roota/etc ]; then
+    ROOT="/roota"
+    LIVE="${BRUNCH_LIVE:-0}"
+else
+    ROOT=""
+    LIVE="${BRUNCH_LIVE:-1}"
+fi
+
+ret=0
+mark_err() { ret=$((ret | $1)); }
+
+TMP_FILE=""
+cleanup() { [ -n "${TMP_FILE:-}" ] && rm -f -- "$TMP_FILE" || true; }
+trap 'cleanup' EXIT
+trap 'trap - EXIT INT TERM; cleanup; exit 130' INT
+trap 'trap - EXIT INT TERM; cleanup; exit 143' TERM
+
+set_selinux_ctx() {
+    dst="$1"
+    ref="$2"
+    ctx="$3"
+    if [ -n "$ref" ] && [ -e "$ref" ] && command -v chcon >/dev/null 2>&1; then
+        chcon --reference="$ref" "$dst" 2>/dev/null && return 0
+    fi
+    if command -v chcon >/dev/null 2>&1; then
+        chcon "$ctx" "$dst" 2>/dev/null && return 0
+    fi
+    if [ -n "$ref" ] && [ -e "$ref" ] && command -v getfattr >/dev/null 2>&1 && command -v setfattr >/dev/null 2>&1; then
+        ref_ctx=$(getfattr --only-values -n security.selinux "$ref" 2>/dev/null || true)
+        if [ -n "$ref_ctx" ]; then
+            setfattr -n security.selinux -v "$ref_ctx" "$dst" 2>/dev/null && return 0
+        fi
+    fi
+    if command -v setfattr >/dev/null 2>&1; then
+        setfattr -n security.selinux -v "$ctx" "$dst" 2>/dev/null || true
+    fi
+    return 0
+}
+
+emit_hex_bin() {
+    awk '{
+        sub(/#.*/, "")
+        gsub(/[^0-9a-fA-F]/, "")
+        if (length($0) == 0) next
+        out = ""
+        for (i = 1; i <= length($0); i += 2) {
+            hi = index("0123456789abcdef", tolower(substr($0, i, 1))) - 1
+            lo = index("0123456789abcdef", tolower(substr($0, i + 1, 1))) - 1
+            out = out sprintf("\\0%03o", hi * 16 + lo)
+        }
+        printf "printf \"%%b\" \"%s\"\n", out
+    }' | /bin/sh
+}
+
+REF_BIN="${ROOT}/usr/bin/mawk"
+[ -f "$REF_BIN" ] || REF_BIN="${ROOT}/bin/sh"
+REF_INIT="${ROOT}/etc/init/cras.conf"
+[ -f "$REF_INIT" ] || REF_INIT="${ROOT}/etc/init/ui.conf"
+REF_CONF="${ROOT}/etc/hosts"
+[ -f "$REF_CONF" ] || REF_CONF="$REF_INIT"
+
+V4L2_BIN="${ROOT}/usr/sbin/cros-camera-v4l2"
+CTRL_BIN="${ROOT}/usr/bin/cros-camera-ctrl"
+CTRL_CONF="${ROOT}/etc/camera-controls.conf"
+UPSTART_CONF="${ROOT}/etc/init/cros-camera-ctrl.conf"
+UDEV_RULE="${ROOT}/lib/udev/rules.d/99-cros-camera-ctrl.rules"
+
+mkdir -p "${ROOT}/usr/sbin" "${ROOT}/usr/bin" "${ROOT}/etc" "${ROOT}/etc/init"
+
+rm -f -- "$UDEV_RULE" "${ROOT}/etc/ld.so.conf.d/99-usr-local-python.conf"     "${ROOT}/mnt/stateful_partition/etc/camera-controls.conf"
+if [ "$LIVE" -eq 1 ]; then
+    rm -f -- "/run/cros-camera-ctrl.override.conf" "/mnt/stateful_partition/etc/camera-controls.conf"
+fi
+
+# Install static zero-dependency x86_64 ELF64 V4L2/inotify helper (/usr/sbin/cros-camera-v4l2).
+# Subcommands: query <dev> | set <dev> <cid> <val> [...] | monitor <stateful_etc> [<dev>...]
+# Strictly static ET_EXEC (PF_R|PF_X, no PT_INTERP, no libc); uses syscalls 0,1,3,16,60,254,257,294.
+EXPECTED_V4L2_SHA256="b206a3b761865f4ce9da4681d20830852d64ce74d90c66d537b40a1b2efc8e99"
+TMP_FILE=$(mktemp "${ROOT}/usr/sbin/.cros-camera-v4l2.tmp.XXXXXX")
+if emit_hex_bin > "$TMP_FILE" << 'V4L2_HEX_EOF'
+7f454c4602010100000000000000000002003e00010000007800400000000000
+4000000000000000000000000000000000000000400038000100000000000000
+0100000005000000000000000000000000004000000000000000400000000000
+9808000000000000980800000000000000100000000000004889e5488b5d0048
+83fb020f8c4c0000004c8b65104c89e7488d359a070000e8190600004885c00f
+85450000004c89e7488d3588070000e8010600004885c00f85130200004c89e7
+488d3574070000e8e90500004885c00f8573030000bf01000000b83c0000000f
+0531ffb83c0000000f054883fb030f8ce1ffffff48c7c79cffffff488b7518ba
+000800004531d2b8010100000f054885c00f88beffffff4989c44881ec000100
+0041bd000000804889e731c0b944000000f3aa44892c244c89e7be245644c048
+89e2b8100000000f054885c00f8868010000448b34244589f54181cd00000080
+8b44240483f8060f84baffffff8b442438f7c0010000000f85aaffffff4c8d7c
+24604c89ff4489f6e804060000c6007c48ffc04889c74863742428e8df050000
+c6007c48ffc04889c7486374242ce8cc050000c6007c48ffc048637424304883
+fe000f8f05000000be010000004889c7e8aa050000c6007c48ffc04889c74863
+742434e897050000c6007c48ffc04889c78b742438e897050000c6007c48ffc0
+4889c34489742450c7442454000000004c89e7be1b5608c0488d542450b81000
+00000f054885c00f88120000004889df4863742454e845050000e913000000c6
+034ec643016fc643026ec6430365488d4304c6007c48ffc031c983f9200f8d39
+0000000fb6540c0885d20f842c00000083fa200f8c1200000083fa7f0f8d0900
+000083fa7c0f8505000000ba20000000881048ffc0ffc1e9beffffffc6000a48
+ffc04889c24c29fabf010000004c89fee823050000e96dfeffff4881c4000100
+004c89e7b8030000000f05e911feffff4883fb050f8cfbfdffff48c7c79cffff
+ff488b7518ba000800004531d2b8010100000f054885c00f883f0100004989c4
+4883ec6049c7c503000000498d45014839d80f8d110100004a8b7ced08e8e703
+00004885d20f84f50000004989c64a8b7ced10e8d10300004885d20f84df0000
+004989c74489342444897c24044c89e7be1c5608c04889e2b8100000000f0548
+85c00f88680000004489342444897c24044c89e7be1b5608c04889e2b8100000
+000f05488d7c24104489f6e801040000c6007cc640014fc640024bc640037c48
+83c0044889c74863742404e8cf030000c6000a48ffc0488d7424104889c24829
+f2bf01000000e80d040000e95000000048f7d84989c7488d7c24104489f6e8ae
+030000c6007cc6400145c6400252c6400352c640047c4883c0054889c74c89fe
+e88c030000c6000a48ffc0488d7424104889c24829f2bf01000000e8b8030000
+4983c502e9e2feffff4883c4604c89e7b8030000000f05e9a5fcffffbf020000
+00b83c0000000f054883fb030f8c83fcffffbf00000800b8260100000f054885
+c00f886efcffff4989c44881ec301000004c89e7488d35c8030000ba00030000
+b8fe0000000f0548898424001000004c89e7488d35af030000ba8a030000b8fe
+0000000f0548898424081000004c89e7488d3596030000ba8a030000b8fe0000
+000f0548898424101000004c89e7488b7518ba8a030000b8fe0000000f054889
+84241810000049c7c5030000004939dd0f8d1c0000004c89e74a8b74ed08ba20
+040000b8fe0000000f0549ffc5e9dbffffff4c89e74889e6ba0010000031c00f
+054883f8fc0f84e7ffffff4883f8000f8e6a0100004989c54531f64531ff498d
+46104c39e80f8ff20000004a630c34428b543404428b44340c4d8d46104901c0
+4d39e80f8fd40000004e8d4c34104d89c6483b8c24001000000f845400000048
+3b8c24081000000f846f000000483b8c24101000000f8461000000483b8c2418
+1000000f8453000000f7c2000400000f84090000004183cf01e980fffffff7c2
+200000000f8474ffffff4183cf02e96bffffff85c00f8463ffffff4c89cf488d
+356d020000e8f50000004885c00f844bffffff4183cf01e942ffffff85c00f84
+3affffff4c89cf488d354a020000e8a20000004885c00f85180000004c89cf48
+8d3547020000e88a0000004885c00f840affffff4183cf01e901ffffff41f7c7
+010000000f8424000000bf01000000488d3536020000ba07000000e878010000
+4885c00f8836000000e9a4feffff41f7c7020000000f8497feffffbf01000000
+488d350c020000ba05000000e8470100004885c00f8805000000e973feffff48
+81c4301000004c89e7b8030000000f05e920faffff0fb6070fb60e39c80f8519
+00000085c00f840b00000048ffc748ffc6e9dfffffffb801000000c331c0c30f
+b60e85c90f84160000000fb60739c80f851100000048ffc748ffc6e9dfffffff
+b801000000c331c0c331c04531c00fb60f85c90f846100000083f92d0f851400
+000041b80100000048ffc70fb60f85c90f84440000000fb60f85c90f84270000
+0083f9300f8c3000000083f9390f8f2700000083e9304869c00a0000004801c8
+48ffc7e9ceffffff4585c00f840300000048f7d8ba01000000c331c031d2c348
+85f60f8909000000c6072d48ffc748f7de4883ec204531c04889f048c7c10a00
+000031d248f7f183c2304288140449ffc04885c00f85e8ffffff49ffc8420fb6
+1404881748ffc74d85c00f85eaffffff4883c4204889f8c3534154415589fb49
+89f44989d54d85ed0f842e00000089df4c89e64c89eab8010000000f054883f8
+fc0f84deffffff4883f8000f8e130000004901c44929c5e9c9ffffff31c0415d
+415c5bc348c7c0ffffffff415d415c5bc3717565727900736574006d6f6e6974
+6f72002f646576002f657463002f72756e00766964656f0063616d6572612d63
+6f6e74726f6c732e636f6e660063726f732d63616d6572612d6374726c2e6f76
+6572726964652e636f6e660052455343414e0a4f50454e0a
+V4L2_HEX_EOF
+then
+    actual_sha=$(sha256sum "$TMP_FILE" 2>/dev/null | awk '{print $1}' || true)
+    if [ "$actual_sha" = "$EXPECTED_V4L2_SHA256" ] && chmod 0755 "$TMP_FILE" && mv -f "$TMP_FILE" "$V4L2_BIN"; then
+        TMP_FILE=""
+        set_selinux_ctx "$V4L2_BIN" "$REF_BIN" "u:object_r:cros_system_file:s0"
+    else
+        rm -f -- "$TMP_FILE" 2>/dev/null || true
+        TMP_FILE=""
+        mark_err 8
+    fi
+else
+    rm -f -- "$TMP_FILE" 2>/dev/null || true
+    TMP_FILE=""
+    mark_err 8
+fi
+
+TMP_FILE=$(mktemp "${ROOT}/etc/.camera-controls.conf.tmp.XXXXXX")
+if cat <<'CONFEOF' > "$TMP_FILE" && chmod 0644 "$TMP_FILE" && mv -f "$TMP_FILE" "$CTRL_CONF"
+USB_VENDOR=3277
+USB_PRODUCT=0018
+
+power_line_frequency=2
+backlight_compensation=2
+brightness=48
+contrast=42
+gamma=90
+saturation=72
+sharpness=5
+gain=0
+exposure_dynamic_framerate=1
+white_balance_automatic=1
+
+# To test changes live:
+# sudo cros-camera-ctrl --list
+# sudo cros-camera-ctrl --set [argument1]=[value] [argument2]=[value] ...
+#
+# To save live overrides:
+# sudo cros-camera-ctrl --set --save brightness=40
+#
+# To revert to values saved in this file:
+# sudo cros-camera-ctrl --reset
+CONFEOF
+then
+    TMP_FILE=""
+    set_selinux_ctx "$CTRL_CONF" "$REF_CONF" "u:object_r:cros_system_file:s0"
+else
+    mark_err 1
+fi
+
+TMP_FILE=$(mktemp "${ROOT}/usr/bin/.cros-camera-ctrl.tmp.XXXXXX")
+if cat <<'CTRLEOF' > "$TMP_FILE" && chmod 0755 "$TMP_FILE" && mv -f "$TMP_FILE" "$CTRL_BIN"
+#!/bin/sh
+# Pure POSIX sh + awk cros-camera-ctrl frontend + inotify daemon (zero Python / zero /usr/local).
+
+set -eu
+(set -o pipefail) 2>/dev/null && set -o pipefail
+umask 022
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+
+DEFAULT_CONF="${CROS_CAMERA_DEFAULT_CONF:-/etc/camera-controls.conf}"
+STATEFUL_CONF="${CROS_CAMERA_STATEFUL_CONF:-/mnt/stateful_partition/etc/camera-controls.conf}"
+RUNTIME_CONF="${CROS_CAMERA_RUNTIME_CONF:-/run/cros-camera-ctrl.override.conf}"
+LOCK_FILE="${CROS_CAMERA_LOCK_FILE:-/run/cros-camera-ctrl.lock}"
+SYSFS_ROOT="${CROS_CAMERA_SYSFS:-/sys}"
+V4L2_BIN="${CROS_CAMERA_V4L2_BIN:-/usr/sbin/cros-camera-v4l2}"
+
+usage() {
+    printf 'Usage: cros-camera-ctrl [--apply | --list | --set [--save] key=val ... | --reset | --daemon | --udev]\n'
+}
+
+case " $* " in
+    *" -h "*|*" --help "*)
+        usage
+        exit 0
+        ;;
+    *" --udev "*)
+        exit 0
+        ;;
+esac
+
+if [ ! -x "$V4L2_BIN" ]; then
+    case " $* " in
+        *" --reset "*)
+            for ov in "$RUNTIME_CONF" "$STATEFUL_CONF"; do
+                [ ! -L "$ov" ] || { printf 'ERROR: Refusing symlink: %s\n' "$ov" >&2; exit 1; }
+                rm -f -- "$ov"
+            done
+            printf 'Removed camera overrides (%s unavailable).\n' "$V4L2_BIN"
+            exit 0
+            ;;
+        *" --daemon "*)
+            printf 'cros-camera-ctrl: %s unavailable, daemon exiting.\n' "$V4L2_BIN" >&2
+            exit 0
+            ;;
+        *)
+            printf 'ERROR: %s is required for V4L2 camera controls.\n' "$V4L2_BIN" >&2
+            exit 1
+            ;;
+    esac
+fi
+
+normalize_name() {
+    awk -v raw="$1" 'BEGIN {
+        s = tolower(raw)
+        gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", s)
+        out = ""
+        prev_us = 0
+        for (i = 1; i <= length(s); i++) {
+            ch = substr(s, i, 1)
+            if (ch ~ /[a-z0-9]/) {
+                out = out ch
+                prev_us = 0
+            } else if (!prev_us) {
+                out = out "_"
+                prev_us = 1
+            }
+        }
+        gsub(/^_+|_+$/, "", out)
+        print out
+    }'
+}
+
+# Security: reject non-printable / control bytes in override values to prevent newline/control injection.
+has_control_chars() {
+    awk -v v="$1" 'BEGIN {
+        for (i = 1; i <= length(v); i++) {
+            c = substr(v, i, 1)
+            if (c !~ /[ -~]/) exit 0
+        }
+        exit 1
+    }'
+}
+
+get_file_sha256() {
+    if [ -f "$1" ] && [ ! -L "$1" ]; then
+        sha256sum "$1" 2>/dev/null | awk '{print tolower($1)}' || true
+    fi
+    return 0
+}
+
+_CR=$(printf '\r')
+_NL='
+'
+
+lower_ascii() {
+    _la="$1"
+    case "$_la" in
+        *[A-Z]*) printf '%s' "$_la" | tr '[:upper:]' '[:lower:]' ;;
+        *) printf '%s' "$_la" ;;
+    esac
+}
+
+# Optimization: zero-fork sysfs reader using POSIX IFS= read and parameter expansion trimming.
+read_sysfs() {
+    [ -r "$1" ] || return 0
+    _rs=""
+    IFS= read -r _rs < "$1" 2>/dev/null || true
+    _rs=${_rs%"$_CR"}
+    _rs=${_rs#"${_rs%%[![:space:]]*}"}
+    _rs=${_rs%"${_rs##*[![:space:]]}"}
+    printf '%s' "$_rs"
+}
+
+# Loads DEFAULT_CONF + valid STATEFUL_CONF + valid RUNTIME_CONF and outputs:
+#   VENDOR:<val>
+#   PRODUCT:<val>
+#   CTRL:<key>=<val>
+load_config_lines() {
+    # Optimization & integrity: only compute BASE_CONF_HASH when override files exist; purge stale overrides.
+    if [ -e "$STATEFUL_CONF" ] || [ -e "$RUNTIME_CONF" ]; then
+        def_hash=$(get_file_sha256 "$DEFAULT_CONF")
+        for over in "$STATEFUL_CONF" "$RUNTIME_CONF"; do
+            [ -f "$over" ] && [ ! -L "$over" ] || continue
+            if [ -n "$def_hash" ]; then
+                bhash=$(awk -F= '/^[ \t]*BASE_CONF_HASH[ \t]*=/ { gsub(/[ \t\r\n]/, "", $2); print tolower($2); exit }' "$over" 2>/dev/null || true)
+                if [ "$bhash" != "$def_hash" ]; then
+                    rm -f -- "$over" 2>/dev/null || true
+                fi
+            fi
+        done
+    fi
+
+    set --
+    for f in "$DEFAULT_CONF" "$STATEFUL_CONF" "$RUNTIME_CONF"; do
+        [ -f "$f" ] && [ ! -L "$f" ] && set -- "$@" "$f"
+    done
+    if [ "$#" -eq 0 ]; then
+        printf 'VENDOR:3277\nPRODUCT:0018\n'
+        return 0
+    fi
+
+    awk '
+    function norm(raw,    s, out, prev_us, i, ch) {
+        s = tolower(raw)
+        gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", s)
+        out = ""; prev_us = 0
+        for (i = 1; i <= length(s); i++) {
+            ch = substr(s, i, 1)
+            if (ch ~ /[a-z0-9]/) { out = out ch; prev_us = 0 }
+            else if (!prev_us) { out = out "_"; prev_us = 1 }
+        }
+        gsub(/^_+|_+$/, "", out)
+        return out
+    }
+    BEGIN {
+        vendor = "3277"; product = "0018"
+        canon["auto_white_balance"] = "white_balance_automatic"
+        canon["exposure_auto"] = "auto_exposure"
+        canon["exposure_absolute"] = "exposure_time_absolute"
+        canon["exposure_auto_priority"] = "exposure_dynamic_framerate"
+        canon["focus_auto"] = "focus_automatic_continuous"
+    }
+    {
+        sub(/#.*/, "")
+        gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "")
+        if ($0 == "" || index($0, "=") == 0) next
+        eq = index($0, "=")
+        k = substr($0, 1, eq - 1)
+        v = substr($0, eq + 1)
+        gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", k)
+        gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", v)
+        if (k == "USB_VENDOR") vendor = tolower(v)
+        else if (k == "USB_PRODUCT") product = tolower(v)
+        else if (k == "BASE_CONF_HASH") next
+        else {
+            nk = norm(k)
+            if (nk == "") next
+            c = (nk in canon) ? canon[nk] : nk
+            for (ak in canon) {
+                if (canon[ak] == c && (ak in ctrls) && ak != nk) delete ctrls[ak]
+            }
+            if ((c in ctrls) && c != nk) delete ctrls[c]
+            ctrls[nk] = v
+        }
+    }
+    END {
+        printf "VENDOR:%s\n", vendor
+        printf "PRODUCT:%s\n", product
+        for (k in ctrls) printf "CTRL:%s=%s\n", k, ctrls[k]
+    }' "$@" 2>/dev/null || printf 'VENDOR:3277\nPRODUCT:0018\n'
+}
+
+save_overrides() {
+    target_path="$1"
+    shift
+    # Security: refuse symlink override targets or parent directories to prevent arbitrary file clobber.
+    if [ -L "$target_path" ]; then
+        printf 'ERROR: Refusing symlink override path: %s\n' "$target_path" >&2
+        return 1
+    fi
+    target_dir=$(dirname -- "$target_path")
+    target_base=$(basename -- "$target_path")
+    if [ -L "$target_dir" ]; then
+        printf 'ERROR: Refusing symlink override directory: %s\n' "$target_dir" >&2
+        return 1
+    fi
+    mkdir -p "$target_dir"
+    def_hash=$(get_file_sha256 "$DEFAULT_CONF")
+
+    existing_file=""
+    if [ -f "$target_path" ]; then
+        if [ -n "$def_hash" ]; then
+            bhash=$(awk -F= '/^[ \t]*BASE_CONF_HASH[ \t]*=/ { gsub(/[ \t\r\n]/, "", $2); print tolower($2); exit }' "$target_path" 2>/dev/null || true)
+            if [ "$bhash" = "$def_hash" ]; then
+                existing_file="$target_path"
+            fi
+        else
+            existing_file="$target_path"
+        fi
+    fi
+
+    tmp_ov=$(mktemp "${target_dir}/.${target_base}.tmp.XXXXXX")
+    trap 'rm -f -- "${tmp_ov:-}" 2>/dev/null || true' EXIT INT TERM
+    {
+        printf '# Camera control overrides (managed by cros-camera-ctrl)\n'
+        if [ -n "$def_hash" ]; then
+            printf 'BASE_CONF_HASH=%s\n' "$def_hash"
+        fi
+        {
+            if [ -n "$existing_file" ]; then
+                cat "$existing_file"
+            fi
+            for kv in "$@"; do
+                printf '%s\n' "$kv"
+            done
+        } | awk '
+        function norm(raw,    s, out, prev_us, i, ch) {
+            s = tolower(raw)
+            gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", s)
+            out = ""; prev_us = 0
+            for (i = 1; i <= length(s); i++) {
+                ch = substr(s, i, 1)
+                if (ch ~ /[a-z0-9]/) { out = out ch; prev_us = 0 }
+                else if (!prev_us) { out = out "_"; prev_us = 1 }
+            }
+            gsub(/^_+|_+$/, "", out)
+            return out
+        }
+        BEGIN {
+            v = ""; p = ""
+            canon["auto_white_balance"] = "white_balance_automatic"
+            canon["exposure_auto"] = "auto_exposure"
+            canon["exposure_absolute"] = "exposure_time_absolute"
+            canon["exposure_auto_priority"] = "exposure_dynamic_framerate"
+            canon["focus_auto"] = "focus_automatic_continuous"
+        }
+        {
+            sub(/#.*/, "")
+            gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "")
+            if ($0 == "" || index($0, "=") == 0) next
+            eq = index($0, "=")
+            k = substr($0, 1, eq - 1)
+            val = substr($0, eq + 1)
+            gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", k)
+            gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", val)
+            if (k == "USB_VENDOR") v = tolower(val)
+            else if (k == "USB_PRODUCT") p = tolower(val)
+            else if (k == "BASE_CONF_HASH") next
+            else {
+                nk = norm(k)
+                if (nk == "") next
+                c = (nk in canon) ? canon[nk] : nk
+                for (ak in canon) {
+                    if (canon[ak] == c && (ak in ctrls) && ak != nk) delete ctrls[ak]
+                }
+                if ((c in ctrls) && c != nk) delete ctrls[c]
+                ctrls[nk] = val
+                order[++n] = nk
+            }
+        }
+        END {
+            if (v != "") printf "USB_VENDOR=%s\n", v
+            if (p != "") printf "USB_PRODUCT=%s\n", p
+            for (i = 1; i <= n; i++) {
+                k = order[i]
+                if ((k in ctrls) && !(k in printed)) {
+                    printf "%s=%s\n", k, ctrls[k]
+                    printed[k] = 1
+                }
+            }
+        }'
+    } > "$tmp_ov"
+    chmod 0644 "$tmp_ov"
+    mv -f "$tmp_ov" "$target_path"
+    tmp_ov=""
+    trap - EXIT INT TERM
+    return 0
+}
+
+notify_daemon() {
+    [ -f "$LOCK_FILE" ] && [ ! -L "$LOCK_FILE" ] || return 0
+    dpid=$(read_sysfs "$LOCK_FILE")
+    case "$dpid" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    [ "$dpid" -gt 1 ] || return 0
+    if [ -r "/proc/${dpid}/cmdline" ] && tr '\0' ' ' < "/proc/${dpid}/cmdline" 2>/dev/null | grep -q 'cros-camera-ctrl'; then
+        kill -HUP "$dpid" 2>/dev/null || true
+    fi
+    return 0
+}
+
+# Optimization: walk sysfs parent chain via string slicing and zero-fork IFS= read instead of tr/dirname subshells.
+find_usb_parent_vars() {
+    _fup_dir=$(readlink -f "${1}/device" 2>/dev/null || true)
+    _usb_dir=""; _usb_v=""; _usb_p=""
+    _i=0
+    while [ "$_i" -lt 6 ] && [ -n "$_fup_dir" ] && [ "$_fup_dir" != "/" ]; do
+        if [ -r "${_fup_dir}/idVendor" ] && [ -r "${_fup_dir}/idProduct" ]; then
+            IFS= read -r _usb_v < "${_fup_dir}/idVendor" 2>/dev/null || _usb_v=""
+            IFS= read -r _usb_p < "${_fup_dir}/idProduct" 2>/dev/null || _usb_p=""
+            _usb_v=${_usb_v%"$_CR"}; _usb_p=${_usb_p%"$_CR"}
+            [ -n "$_usb_v" ] && [ -n "$_usb_p" ] && { _usb_dir="$_fup_dir"; return 0; }
+        fi
+        case "$_fup_dir" in
+            */*) _fup_dir=${_fup_dir%/*}; [ -n "$_fup_dir" ] || _fup_dir="/" ;;
+            *) break ;;
+        esac
+        _i=$((_i + 1))
+    done
+    return 1
+}
+
+find_usb_parent() {
+    find_usb_parent_vars "$1" || return 1
+    case "$_usb_v" in *[A-Z]*) _usb_v=$(lower_ascii "$_usb_v") ;; esac
+    case "$_usb_p" in *[A-Z]*) _usb_p=$(lower_ascii "$_usb_p") ;; esac
+    printf '%s|%s|%s\n' "$_usb_dir" "$_usb_v" "$_usb_p"
+}
+
+enable_usb_autosuspend() {
+    usb_dir="$1"
+    [ -n "$usb_dir" ] || return 0
+    if [ -w "${usb_dir}/power/autosuspend_delay_ms" ]; then
+        IFS= read -r _cur_d < "${usb_dir}/power/autosuspend_delay_ms" 2>/dev/null || _cur_d=""
+        [ "$_cur_d" = "2000" ] || printf '2000\n' > "${usb_dir}/power/autosuspend_delay_ms" 2>/dev/null || true
+    fi
+    if [ -w "${usb_dir}/power/control" ]; then
+        IFS= read -r _cur_c < "${usb_dir}/power/control" 2>/dev/null || _cur_c=""
+        [ "$_cur_c" = "auto" ] || printf 'auto\n' > "${usb_dir}/power/control" 2>/dev/null || true
+    fi
+    return 0
+}
+
+find_camera_nodes() {
+    t_vend=${1:-}
+    t_prod=${2:-}
+    case "$t_vend" in *[A-Z]*) t_vend=$(lower_ascii "$t_vend") ;; esac
+    case "$t_prod" in *[A-Z]*) t_prod=$(lower_ascii "$t_prod") ;; esac
+    rgb_list=""; all_list=""
+    for sys_dir in "${SYSFS_ROOT}/class/video4linux/video"*; do
+        [ -e "$sys_dir" ] || continue
+        dev_name=${sys_dir##*/}
+        dev_path="/dev/${dev_name}"
+        [ -e "$dev_path" ] || continue
+        # Filter metadata nodes (index != 0) before resolving USB parents to skip extra readlink forks.
+        idx_str=""
+        [ -r "${sys_dir}/index" ] && IFS= read -r idx_str < "${sys_dir}/index" 2>/dev/null || true
+        idx_str=${idx_str%"$_CR"}
+        [ -z "$idx_str" ] || [ "$idx_str" = "0" ] || continue
+        find_usb_parent_vars "$sys_dir" || continue
+        case "$_usb_v" in *[A-Z]*) _usb_v=$(lower_ascii "$_usb_v") ;; esac
+        case "$_usb_p" in *[A-Z]*) _usb_p=$(lower_ascii "$_usb_p") ;; esac
+        if [ -n "$t_vend" ] && [ -n "$t_prod" ]; then
+            if [ "$_usb_v" != "$t_vend" ] || [ "$_usb_p" != "$t_prod" ]; then
+                continue
+            fi
+        fi
+        enable_usb_autosuspend "$_usb_dir"
+        v_name=""
+        [ -r "${sys_dir}/name" ] && IFS= read -r v_name < "${sys_dir}/name" 2>/dev/null || true
+        all_list="${all_list:+${all_list}$_NL}${dev_path}"
+        case "$v_name" in
+            *"IR camera"*|*"IR Camera"*|*" IR "*) continue ;;
+        esac
+        rgb_list="${rgb_list:+${rgb_list}$_NL}${dev_path}"
+    done
+    if [ -n "$rgb_list" ]; then
+        printf '%s\n' "$rgb_list"
+    elif [ -n "$all_list" ]; then
+        printf '%s\n' "$all_list"
+    fi
+    return 0
+}
+
+is_held_by_other_process() {
+    dev_path="$1"
+    found_fd=$(find /proc/[0-9]*/fd -maxdepth 1 ! -path "/proc/$$/fd/*" -lname "$dev_path" -print -quit 2>/dev/null || true)
+    [ -n "$found_fd" ]
+}
+
+apply_controls_to_node() {
+    dev_path="$1"
+    cfg_lines="$2"
+    only_if_changed="${3:-0}"
+    verbose="${4:-0}"
+
+    q_out=$("$V4L2_BIN" query "$dev_path" 2>/dev/null) || {
+        if [ "$verbose" -eq 1 ]; then
+            printf '[%s] Failed to open device\n' "$dev_path" >&2
+        fi
+        return 1
+    }
+
+    plan=$(awk -v dev="$dev_path" -v only="$only_if_changed" -v verb="$verbose" -v qdata="$q_out" -v cdata="$cfg_lines" '
+    function norm(raw,    s, out, prev_us, i, ch) {
+        s = tolower(raw)
+        gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", s)
+        out = ""; prev_us = 0
+        for (i = 1; i <= length(s); i++) {
+            ch = substr(s, i, 1)
+            if (ch ~ /[a-z0-9]/) { out = out ch; prev_us = 0 }
+            else if (!prev_us) { out = out "_"; prev_us = 1 }
+        }
+        gsub(/^_+|_+$/, "", out)
+        return out
+    }
+    function round_int(x) {
+        return (x >= 0) ? int(x + 0.5) : -int(-x + 0.5)
+    }
+    BEGIN {
+        std["brightness"]                 = 9963776
+        std["contrast"]                   = 9963777
+        std["saturation"]                 = 9963778
+        std["hue"]                        = 9963779
+        std["white_balance_automatic"]    = 9963788
+        std["auto_white_balance"]         = 9963788
+        std["gamma"]                      = 9963792
+        std["gain"]                       = 9963795
+        std["power_line_frequency"]       = 9963800
+        std["hue_auto"]                   = 9963801
+        std["white_balance_temperature"]  = 9963802
+        std["sharpness"]                  = 9963803
+        std["backlight_compensation"]     = 9963804
+        std["auto_exposure"]              = 10094849
+        std["exposure_auto"]              = 10094849
+        std["exposure_time_absolute"]     = 10094850
+        std["exposure_absolute"]          = 10094850
+        std["exposure_dynamic_framerate"] = 10094851
+        std["exposure_auto_priority"]     = 10094851
+        std["focus_absolute"]             = 10094858
+        std["focus_automatic_continuous"] = 10094860
+        std["focus_auto"]                 = 10094860
+
+        alias["auto_white_balance"]     = "white_balance_automatic"
+        alias["exposure_auto"]          = "auto_exposure"
+        alias["exposure_absolute"]      = "exposure_time_absolute"
+        alias["exposure_auto_priority"] = "exposure_dynamic_framerate"
+        alias["focus_auto"]             = "focus_automatic_continuous"
+
+        prio["power_line_frequency"] = 1
+        prio["auto_exposure"] = 1
+        prio["exposure_auto"] = 1
+        prio["exposure_dynamic_framerate"] = 1
+        prio["exposure_auto_priority"] = 1
+        prio["white_balance_automatic"] = 1
+        prio["auto_white_balance"] = 1
+        prio["hue_auto"] = 1
+        prio["focus_automatic_continuous"] = 1
+        prio["focus_auto"] = 1
+
+        nq = split(qdata, qlines, "\n")
+        for (i = 1; i <= nq; i++) {
+            if (qlines[i] == "") continue
+            split(qlines[i], f, "|")
+            qid = f[1] + 0
+            nrm = norm(f[8])
+            name_to_id[nrm] = qid
+            h_min[qid] = f[2] + 0
+            h_max[qid] = f[3] + 0
+            h_step[qid] = (f[4] + 0 > 0) ? (f[4] + 0) : 1
+            h_flags[qid] = f[6] + 0
+            h_cur[qid] = f[7]
+        }
+
+        nc = split(cdata, clines, "\n")
+        nk = 0
+        for (i = 1; i <= nc; i++) {
+            if (substr(clines[i], 1, 5) != "CTRL:") continue
+            kv = substr(clines[i], 6)
+            eq = index(kv, "=")
+            if (eq == 0) continue
+            ck = substr(kv, 1, eq - 1)
+            cv = substr(kv, eq + 1)
+            keys[++nk] = ck
+            vals[ck] = cv
+        }
+        # Sort priority keys first, then alphabetical
+        for (i = 1; i <= nk; i++) {
+            for (j = i + 1; j <= nk; j++) {
+                pi = (keys[i] in prio) ? 0 : 1
+                pj = (keys[j] in prio) ? 0 : 1
+                if (pj < pi || (pj == pi && keys[j] < keys[i])) {
+                    t = keys[i]; keys[i] = keys[j]; keys[j] = t
+                }
+            }
+        }
+
+        for (i = 1; i <= nk; i++) {
+            k = keys[i]
+            spec = vals[k]
+            cid = 0
+            if (k in name_to_id) cid = name_to_id[k]
+            else if ((k in alias) && (alias[k] in name_to_id)) cid = name_to_id[alias[k]]
+            else if ((k in std) && (std[k] in h_min)) cid = std[k]
+
+            if (cid == 0) {
+                if (verb == 1) {
+                    printf "ERR|[%s] Control \"%s\" is not supported by this node (run --list to see valid names)\n", dev, k
+                }
+                continue
+            }
+
+            gsub(/^[ \t]+|[ \t]+$/, "", spec)
+            is_pct = (substr(spec, length(spec), 1) == "%")
+            num_s = is_pct ? substr(spec, 1, length(spec) - 1) : spec
+            gsub(/^[ \t]+|[ \t]+$/, "", num_s)
+            if (num_s !~ /^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)$/) {
+                if (verb == 1) {
+                    printf "ERR|[%s] Invalid value \"%s\" for \"%s\"\n", dev, spec, k
+                }
+                continue
+            }
+            num_v = num_s + 0
+            if (is_pct) {
+                if (num_v < 0) num_v = 0
+                if (num_v > 100) num_v = 100
+                raw = h_min[cid] + (h_max[cid] - h_min[cid]) * (num_v / 100.0)
+            } else {
+                raw = num_v
+            }
+            clamped = round_int(raw)
+            if (clamped < h_min[cid]) clamped = h_min[cid]
+            if (clamped > h_max[cid]) clamped = h_max[cid]
+            st = h_step[cid]
+            tgt = h_min[cid] + int((clamped - h_min[cid]) / st) * st
+
+            if (only == 1 && h_cur[cid] != "None" && (h_cur[cid] + 0) == tgt) continue
+            printf "%d|%s|%s|%d|%d\n", cid, k, h_cur[cid], tgt, h_flags[cid]
+        }
+    }')
+
+    [ -n "$plan" ] || return 0
+
+    plan_msgs=$(printf '%s\n' "$plan" | sed -n 's/^ERR|//p')
+    if [ -n "$plan_msgs" ]; then
+        printf '%s\n' "$plan_msgs" >&2
+    fi
+    plan=$(printf '%s\n' "$plan" | grep -v '^ERR|' || true)
+    [ -n "$plan" ] || return 0
+
+    args=""
+    old_ifs=$IFS
+    IFS='
+'
+    for pline in $plan; do
+        cid=${pline%%|*}
+        rest=${pline#*|}
+        k=${rest%%|*}
+        rest=${rest#*|}
+        oldv=${rest%%|*}
+        rest=${rest#*|}
+        tgt=${rest%%|*}
+        args="${args} ${cid} ${tgt}"
+    done
+    IFS=$old_ifs
+
+    # Word splitting of integer args is intentional here.
+    set_out=$("$V4L2_BIN" set "$dev_path" $args 2>/dev/null || true)
+
+    if [ "$verbose" -eq 1 ]; then
+        IFS='
+'
+        for pline in $plan; do
+            cid=${pline%%|*}
+            rest=${pline#*|}
+            k=${rest%%|*}
+            rest=${rest#*|}
+            oldv=${rest%%|*}
+            rest=${rest#*|}
+            tgt=${rest%%|*}
+            fl=${rest#*|}
+            res_line=$(printf '%s\n' "$set_out" | awk -F'|' -v id="$cid" '$1 == id { print $2 "|" $3; exit }')
+            status=${res_line%%|*}
+            rval=${res_line#*|}
+            if [ "$status" = "OK" ]; then
+                printf '[%s] %s: %s -> %s (target=%s)\n' "$dev_path" "$k" "$oldv" "$rval" "$tgt"
+            elif [ "$status" = "ERR" ]; then
+                hint=""
+                if [ $((fl & 16)) -ne 0 ]; then
+                    hint=" (control is inactive/locked by an auto mode switch)"
+                fi
+                printf '[%s] Failed to set %s=%s: errno=%s%s\n' "$dev_path" "$k" "$tgt" "$rval" "$hint" >&2
+            fi
+        done
+        IFS=$old_ifs
+    fi
+    return 0
+}
+
+cmd_list() {
+    cfg_lines=$(load_config_lines)
+    vendor=${cfg_lines#*VENDOR:}; vendor=${vendor%%"$_NL"*}
+    product=${cfg_lines#*PRODUCT:}; product=${product%%"$_NL"*}
+    nodes=$(find_camera_nodes "$vendor" "$product")
+    if [ -z "$nodes" ]; then
+        nodes=$(find_camera_nodes "" "")
+    fi
+    if [ -z "$nodes" ]; then
+        printf 'No V4L2 control-capable camera nodes found.\n'
+        return 1
+    fi
+
+    old_ifs=$IFS; IFS="$_NL"; set -f
+    for dev_path in $nodes; do
+        set +f; IFS=$old_ifs
+        printf '=== %s (USB %s:%s) ===\n' "$dev_path" "$vendor" "$product"
+        q_out=$("$V4L2_BIN" query "$dev_path" 2>/dev/null || true)
+        awk -v qdata="$q_out" -v cdata="$cfg_lines" '
+        function norm(raw,    s, out, prev_us, i, ch) {
+            s = tolower(raw)
+            gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", s)
+            out = ""; prev_us = 0
+            for (i = 1; i <= length(s); i++) {
+                ch = substr(s, i, 1)
+                if (ch ~ /[a-z0-9]/) { out = out ch; prev_us = 0 }
+                else if (!prev_us) { out = out "_"; prev_us = 1 }
+            }
+            gsub(/^_+|_+$/, "", out)
+            return out
+        }
+        BEGIN {
+            alias["auto_white_balance"]     = "white_balance_automatic"
+            alias["exposure_auto"]          = "auto_exposure"
+            alias["exposure_absolute"]      = "exposure_time_absolute"
+            alias["exposure_auto_priority"] = "exposure_dynamic_framerate"
+            alias["focus_auto"]             = "focus_automatic_continuous"
+
+            nc = split(cdata, clines, "\n")
+            for (i = 1; i <= nc; i++) {
+                if (substr(clines[i], 1, 5) != "CTRL:") continue
+                kv = substr(clines[i], 6)
+                eq = index(kv, "=")
+                if (eq > 0) cfg[substr(kv, 1, eq - 1)] = substr(kv, eq + 1)
+            }
+            nq = split(qdata, qlines, "\n")
+            for (i = 1; i <= nq; i++) {
+                if (qlines[i] == "") continue
+                split(qlines[i], f, "|")
+                qid = f[1] + 0
+                nrm = norm(f[8])
+                cval = (nrm in cfg) ? cfg[nrm] : "-"
+                if (cval == "-") {
+                    for (ak in alias) {
+                        if (alias[ak] == nrm && (ak in cfg)) { cval = cfg[ak]; break }
+                    }
+                }
+                fl = f[6] + 0
+                inact = (int(fl / 16) % 2 == 1) ? " [INACTIVE]" : ""
+                printf "  %-30s (0x%08x): cur=%s  min=%s max=%s step=%s def=%s  [conf: %s]%s\n", \
+                    nrm, qid, f[7], f[2], f[3], f[4], f[5], cval, inact
+            }
+        }'
+        IFS="$_NL"; set -f
+    done
+    set +f; IFS=$old_ifs
+    return 0
+}
+
+cmd_daemon() {
+    # Security: refuse symlink lock file / stateful directory and isolate event FIFO inside 0700 mktemp dir.
+    if [ -L "$LOCK_FILE" ]; then
+        printf 'ERROR: Refusing symlink lock file: %s\n' "$LOCK_FILE" >&2
+        return 1
+    fi
+    lock_dir=$(dirname -- "$LOCK_FILE")
+    mkdir -p "$lock_dir"
+    exec 9>"$LOCK_FILE"
+    chmod 0600 "$LOCK_FILE" 2>/dev/null || true
+    if ! flock -n 9; then
+        return 0
+    fi
+    printf '%s\n' "$$" > "$LOCK_FILE"
+
+    stateful_etc=$(dirname -- "$STATEFUL_CONF")
+    if [ -L "$stateful_etc" ]; then
+        printf 'ERROR: Refusing symlink dir: %s\n' "$stateful_etc" >&2
+        return 1
+    fi
+    mkdir -p "$stateful_etc"
+
+    EV_DIR=$(mktemp -d "${lock_dir}/.cros-cam-ev.XXXXXX")
+    chmod 0700 "$EV_DIR"
+    EV_FIFO="${EV_DIR}/events.fifo"
+    mkfifo -m 0600 "$EV_FIFO"
+
+    mon_pid=""
+    burst_pid=""
+    daemon_cleanup() {
+        if [ -n "${mon_pid:-}" ]; then
+            pkill -P "$mon_pid" 2>/dev/null || true
+            kill "$mon_pid" 2>/dev/null || true
+        fi
+        if [ -n "${burst_pid:-}" ]; then
+            pkill -P "$burst_pid" 2>/dev/null || true
+            kill "$burst_pid" 2>/dev/null || true
+        fi
+        rm -rf -- "$EV_DIR" 2>/dev/null || true
+    }
+    # Security/reliability: clear EXIT trap before manual cleanup in signal handler to avoid double cleanup.
+    trap 'daemon_cleanup' EXIT
+    trap 'trap - EXIT INT TERM; daemon_cleanup; exit 0' INT TERM
+    trap 'printf "RELOAD\n" >&8' HUP USR1
+
+    exec 8<>"$EV_FIFO"
+
+    cfg_lines=""
+    vendor="3277"
+    product="0018"
+    nodes=""
+    ignore_open_until=0
+
+    # Optimization: zero-fork integer seconds from /proc/uptime instead of date/awk subprocesses.
+    now_sec() {
+        IFS='. ' read -r _up_s _ < /proc/uptime 2>/dev/null || _up_s=""
+        [ -n "$_up_s" ] && printf '%s\n' "$_up_s" || date +%s
+    }
+
+    refresh_watches() {
+        [ -n "${mon_pid:-}" ] && kill "$mon_pid" 2>/dev/null || true
+        [ -n "${mon_pid:-}" ] && wait "$mon_pid" 2>/dev/null || true
+        mon_pid=""
+
+        cfg_lines=$(load_config_lines)
+        vendor=${cfg_lines#*VENDOR:}; vendor=${vendor%%"$_NL"*}
+        product=${cfg_lines#*PRODUCT:}; product=${product%%"$_NL"*}
+        nodes=$(find_camera_nodes "$vendor" "$product")
+        if [ -z "$nodes" ]; then
+            nodes=$(find_camera_nodes "" "")
+        fi
+
+        ignore_open_until=$(( $(now_sec) + 1 ))
+        old_ifs=$IFS; IFS="$_NL"; set -f
+        for dev_path in $nodes; do
+            set +f; IFS=$old_ifs
+            if is_held_by_other_process "$dev_path"; then
+                apply_controls_to_node "$dev_path" "$cfg_lines" 1 0 || true
+            fi
+            IFS="$_NL"; set -f
+        done
+        "$V4L2_BIN" monitor "$stateful_etc" $nodes >&8 2>/dev/null &
+        set +f; IFS=$old_ifs
+        mon_pid=$!
+    }
+
+    refresh_watches
+
+    while IFS= read -r ev <&8; do
+        case "$ev" in
+            RELOAD|RESCAN)
+                if [ -n "${burst_pid:-}" ]; then
+                    pkill -P "$burst_pid" 2>/dev/null || true
+                    kill "$burst_pid" 2>/dev/null || true
+                fi
+                burst_pid=""
+                sleep 0.1
+                refresh_watches
+                ;;
+            OPEN)
+                cur_t=$(now_sec)
+                if [ "$cur_t" -le "$ignore_open_until" ]; then
+                    continue
+                fi
+                if [ -n "${burst_pid:-}" ]; then
+                    pkill -P "$burst_pid" 2>/dev/null || true
+                    kill "$burst_pid" 2>/dev/null || true
+                fi
+                (
+                    sleep 0.20 && printf 'BURST\n' >&8 2>/dev/null || exit 0
+                    sleep 0.40 && printf 'BURST\n' >&8 2>/dev/null || exit 0
+                    sleep 0.60 && printf 'BURST\n' >&8 2>/dev/null || exit 0
+                ) &
+                burst_pid=$!
+                ;;
+            BURST)
+                ignore_open_until=$(( $(now_sec) + 1 ))
+                old_ifs=$IFS; IFS="$_NL"; set -f
+                for dev_path in $nodes; do
+                    set +f; IFS=$old_ifs
+                    if is_held_by_other_process "$dev_path"; then
+                        apply_controls_to_node "$dev_path" "$cfg_lines" 1 0 || true
+                    fi
+                    IFS="$_NL"; set -f
+                done
+                set +f; IFS=$old_ifs
+                ;;
+        esac
+    done
+    return 0
+}
+
+case "${1:-}" in
+    ""|--apply)
+        cfg_lines=$(load_config_lines)
+        vendor=${cfg_lines#*VENDOR:}; vendor=${vendor%%"$_NL"*}
+        product=${cfg_lines#*PRODUCT:}; product=${product%%"$_NL"*}
+        nodes=$(find_camera_nodes "$vendor" "$product")
+        [ -n "$nodes" ] || nodes=$(find_camera_nodes "" "")
+        old_ifs=$IFS; IFS="$_NL"; set -f
+        for dev_path in $nodes; do
+            set +f; IFS=$old_ifs
+            apply_controls_to_node "$dev_path" "$cfg_lines" 0 1 || true
+            IFS="$_NL"; set -f
+        done
+        set +f; IFS=$old_ifs
+        notify_daemon
+        exit 0
+        ;;
+    --list)
+        cmd_list
+        exit $?
+        ;;
+    --reset)
+        for ov in "$RUNTIME_CONF" "$STATEFUL_CONF"; do
+            if [ -L "$ov" ]; then
+                printf 'Refusing symlink override path: %s\n' "$ov" >&2
+                exit 1
+            fi
+            if [ -e "$ov" ]; then
+                rm -f -- "$ov"
+                printf 'Removed overrides in %s.\n' "$ov"
+            fi
+        done
+        cfg_lines=$(load_config_lines)
+        vendor=${cfg_lines#*VENDOR:}; vendor=${vendor%%"$_NL"*}
+        product=${cfg_lines#*PRODUCT:}; product=${product%%"$_NL"*}
+        nodes=$(find_camera_nodes "$vendor" "$product")
+        [ -n "$nodes" ] || nodes=$(find_camera_nodes "" "")
+        old_ifs=$IFS; IFS="$_NL"; set -f
+        for dev_path in $nodes; do
+            set +f; IFS=$old_ifs
+            apply_controls_to_node "$dev_path" "$cfg_lines" 0 1 || true
+            IFS="$_NL"; set -f
+        done
+        set +f; IFS=$old_ifs
+        notify_daemon
+        exit 0
+        ;;
+    --set)
+        shift
+        persist_save=0
+        ov_lines=""
+        set -- "$@"
+        for item in "$@"; do
+            if [ "$item" = "--save" ]; then
+                persist_save=1
+                continue
+            fi
+            case "$item" in
+                *=*)
+                    k=${item%%=*}
+                    v=${item#*=}
+                    nk=$(normalize_name "$k")
+                    cv=$(printf '%s' "$v" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+                    if [ -z "$nk" ] || has_control_chars "$cv"; then
+                        printf 'Invalid override item: %s\n' "$item" >&2
+                        exit 1
+                    fi
+                    ov_lines="${ov_lines:+${ov_lines}$_NL}${nk}=${cv}"
+                    ;;
+            esac
+        done
+        if [ -z "$ov_lines" ]; then
+            printf 'Usage: cros-camera-ctrl --set [--save] key1=val1 [key2=val2 ...]\n' >&2
+            exit 1
+        fi
+
+        cfg_lines=$(load_config_lines)
+        vendor=${cfg_lines#*VENDOR:}; vendor=${vendor%%"$_NL"*}
+        product=${cfg_lines#*PRODUCT:}; product=${product%%"$_NL"*}
+        ov_cfg=$(printf '%s\n' "$ov_lines" | sed 's/^/CTRL:/')
+        nodes=$(find_camera_nodes "$vendor" "$product")
+        [ -n "$nodes" ] || nodes=$(find_camera_nodes "" "")
+        old_ifs=$IFS; IFS="$_NL"; set -f
+        for dev_path in $nodes; do
+            set +f; IFS=$old_ifs
+            apply_controls_to_node "$dev_path" "$ov_cfg" 0 1 || true
+            IFS="$_NL"; set -f
+        done
+        set +f; IFS=$old_ifs
+
+        target_conf="$RUNTIME_CONF"
+        [ "$persist_save" -eq 1 ] && target_conf="$STATEFUL_CONF"
+        old_ifs=$IFS
+        IFS='
+'
+        set -- $ov_lines
+        IFS=$old_ifs
+        save_overrides "$target_conf" "$@"
+        notify_daemon
+        exit 0
+        ;;
+    --daemon)
+        cmd_daemon
+        exit $?
+        ;;
+    *)
+        usage
+        exit 0
+        ;;
+esac
+CTRLEOF
+then
+    TMP_FILE=""
+    set_selinux_ctx "$CTRL_BIN" "$REF_BIN" "u:object_r:cros_system_file:s0"
+else
+    mark_err 2
+fi
+
+TMP_FILE=$(mktemp "${ROOT}/etc/init/.cros-camera-ctrl.conf.tmp.XXXXXX")
+if cat <<'INITEOF' > "$TMP_FILE" && chmod 0644 "$TMP_FILE" && mv -f "$TMP_FILE" "$UPSTART_CONF"
+description "Persistent V4L2 camera property daemon for Brunch ChromeOS"
+author "brunch-patch"
+
+start on started system-services or started cros-camera
+stop on stopping system-services
+
+respawn
+respawn limit 10 30
+
+env PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+
+exec /usr/bin/cros-camera-ctrl --daemon
+INITEOF
+then
+    TMP_FILE=""
+    set_selinux_ctx "$UPSTART_CONF" "$REF_INIT" "u:object_r:cros_conf_file:s0"
+else
+    mark_err 4
+fi
+
+if [ "$LIVE" -eq 1 ]; then
+    udevadm control --reload-rules 2>/dev/null || true
+    initctl reload-configuration 2>/dev/null || true
+    stop cros-camera-ctrl 2>/dev/null || true
+    start cros-camera-ctrl 2>/dev/null || true
+fi
+
+exit "$ret"
