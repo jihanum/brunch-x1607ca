@@ -43,6 +43,10 @@ apply_cached_rex() (
     esac
     version=$(sed -n 's/^CHROMEOS_RELEASE_VERSION=//p' "$ROOT/etc/lsb-release")
     is_asus_x1607ca || exit 0
+    if rex_unprovisioned "$ROOTC" "$version"; then
+        echo "Rex libraries deferred. Run sudo update --rex-lib and reboot." >&2
+        exit 0
+    fi
     archive=$(rex_cached_archive "$packages" "$version" npu) ||
         { echo "Missing verified Rex assets for $version" >&2; exit 1; }
     if [ -f "$ROOT/etc/ml_core/.brunch-rex-release" ] && rex_assets_current "${ROOT:-/}" "$version"; then exit 0; fi
@@ -1571,7 +1575,7 @@ if [ "$REX_ONLY" = true ]; then
     if [ -z "$LOCAL_DONOR" ] && with_framework ro has_cached_rex "$REX_TARGET"; then
         echo 'Complete matching donor cache verified.'
         if with_framework ro running_complete "$REX_TARGET"; then
-            echo "Running camera, ML, splash, Time of Day preload, flags and previews match."
+            echo "Running camera, ML, splash, Time of Day preload and configured features match."
             if with_framework ro no_pending; then exit 0; fi
         fi
         echo 'Plan: reconcile the complete bundle in a verified offline rebuild.'
@@ -1598,7 +1602,7 @@ if [ "$REX_ONLY" = true ]; then
     with_framework rw hold_donor
     with_framework rw publish_bundle "$REX_TARGET"
     /usr/sbin/chromeos-update --activate-only
-    echo "Rex bundle verified. Camera, ML, splash, DLC and previews will rebuild together on reboot."
+    echo "Rex bundle verified. Reboot to apply camera, ML, splash and DLC assets."
     exit 0
 fi
 
