@@ -397,6 +397,9 @@ if [ -n "$DONOR_BIN" ] || [ "$FETCH_DLCS" -eq 1 ]; then
     fi
 fi
 platform=$(sed -n 's/^CHROMEOS_RELEASE_VERSION=//p' "$ROOT/etc/lsb-release")
+if rex_unprovisioned "$ROOTC" "$platform"; then
+    patch_skip "Plus features deferred. Run sudo update --rex-lib and reboot."
+fi
 DONOR_CACHE=$(rex_bundle "$ROOTC/packages" "$platform" plus) ||
     { echo "No compatible Plus assets for $platform" >&2; exit 1; }
 if [ -d "$DONOR_CACHE/splash" ]; then SPLASH_CACHE=$DONOR_CACHE/splash; fi
