@@ -212,9 +212,25 @@ rex_sealed() (
     cd "$1" || exit 1
     [ ! -L CONTENTS.sha256 ] && [ -s CONTENTS.sha256 ] &&
         [ -z "$(find . ! -type f ! -type d -print -quit)" ] || exit 1
-    awk 'NF!=2 || length($1)!=64 || $1~/[^0-9a-f]/ || $2!~/^\.\/[a-zA-Z0-9+_./-]+$/ || $2~/\/\./ {exit 1}' CONTENTS.sha256 || exit 1
+    awk 'NF!=2 || length($1)!=64 || $1~/[^0-9a-f]/ || $2!~/^\.\/[a-zA-Z0-9+_.\/-]+$/ || $2~/\/\./ {exit 1}' CONTENTS.sha256 || exit 1
     [ "$(find . -type f ! -name CONTENTS.sha256 | LC_ALL=C sort)" = "$(cut -c 67- CONTENTS.sha256)" ] &&
         rex_verify_members CONTENTS.sha256 "${2:-all}"
+)
+
+# Only an unprovisioned install may use the stock stack. A pending
+# transaction, broken pointer or partial legacy bundle must fail validation.
+rex_unprovisioned() (
+    rex_valid_version "$2" || exit 1
+    [ -d "$1/packages" ] && [ ! -L "$1/packages" ] || exit 1
+    for path in "$1/.brunch-update" "$1/packages/rex-current-$2"; do
+        [ ! -e "$path" ] && [ ! -L "$path" ] || exit 1
+    done
+    legacy=$1/packages/cbplus-donor
+    [ ! -L "$legacy" ] || exit 1
+    [ -e "$legacy" ] || exit 0
+    [ -d "$legacy" ] || exit 1
+    entry=$(find "$legacy" -mindepth 1 -print -quit) || exit 1
+    [ -z "$entry" ]
 )
 
 rex_bundle() (
