@@ -385,19 +385,14 @@ fi
 install_ir_camera_udev
 platform=$(sed -n 's/^CHROMEOS_RELEASE_VERSION=//p' "$ROOT/etc/lsb-release")
 patch_include packages/rex-assets.inc || exit 1
-rex_valid_version "$platform" || exit 1
-DONOR_CACHE=$(rex_bundle "$ROOTC/packages" "$platform" camera) || {
-    echo "No verified camera donor for $platform" >&2
-    DONOR_CACHE=
-    mark_err 2
-}
-if [ -n "$DONOR_CACHE" ]; then
-    if check_camera_inputs; then
-        verify_and_install_camera_stack
-    else
-        mark_err 2
-    fi
+if rex_unprovisioned "$ROOTC" "$platform"; then
+    install_camera_ctrl_tools
+    patch_skip "Rex effects deferred. Keeping the stock camera until sudo update --rex-lib and reboot."
 fi
+DONOR_CACHE=$(rex_bundle "$ROOTC/packages" "$platform" camera) ||
+    { echo "No verified camera donor for $platform" >&2; exit 2; }
+check_camera_inputs || exit 2
+verify_and_install_camera_stack
 configure_camera_feature_profile
 harden_cros_camera_sandbox
 install_camera_ctrl_tools
