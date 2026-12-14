@@ -87,6 +87,27 @@ disable_alt_launcher || exit 1
 PATCH_STEP="keyboard configuration"
 ensure_workdir
 
+# ASUS Fn+Esc toggles the firmware layer independently of Ash. Start with
+# the printed hotkeys and leave the manual toggle usable for this session.
+if is_asus_x1607ca; then
+    PATCH_STEP="ASUS top-row default"
+    asus_module="$ROOT/lib/modules/$(uname -r)/kernel/drivers/platform/x86/asus-wmi.ko"
+    fn_conf="$ROOT/etc/modprobe.d/99-x1607ca-fn.conf"
+    # Read the target module's own metadata. Early modinfo needs a host modules.dep.
+    if [ -f "$asus_module" ] && [ ! -L "$asus_module" ] &&
+       tr '\000' '\n' < "$asus_module" | grep -Fx 'parmtype=fnlock_default:bool' >/dev/null; then
+        printf '%s\n' 'options asus_wmi fnlock_default=N' > "$WORK_DIR/asus-fn.conf"
+        if [ ! -e "$fn_conf" ] && [ ! -L "$fn_conf" ]; then
+            atomic_install_file "$WORK_DIR/asus-fn.conf" "$fn_conf" 0644 "" u:object_r:cros_conf_file:s0
+        elif [ -L "$fn_conf" ] || [ ! -f "$fn_conf" ] || ! cmp -s "$WORK_DIR/asus-fn.conf" "$fn_conf"; then
+            echo "60 skipped: preserving existing $fn_conf" >&2
+        fi
+    else
+        echo "60 skipped: no supported asus_wmi fnlock_default parameter" >&2
+    fi
+    PATCH_STEP="keyboard configuration"
+fi
+
 pol_stage="${WORK_DIR}/fn_lock_top_row.json"
 cat > "$pol_stage" <<'POL_EOF'
 {
