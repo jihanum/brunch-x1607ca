@@ -1,0 +1,81 @@
+#!/bin/sh
+set -eu
+(set -o pipefail) 2>/dev/null && set -o pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if [ -d /rootc/patches ]; then ROOTC=/rootc; else ROOTC=/mnt/a; fi
+for trusted in "$ROOTC" "$ROOTC/patches" "$ROOTC/patches/lib" "$ROOTC/patches/lib/common.inc"; do
+    [ ! -L "$trusted" ] && case "$(stat -c '%u:%g:%a' "$trusted")" in 0:0:755|0:0:700|0:0:644) true ;; *) false ;; esac ||
+        { echo "Untrusted patch path $trusted" >&2; exit 1; }
+done
+. "$ROOTC/patches/lib/common.inc" || exit 1
+
+ret=0
+TMP_FILE=""
+cleanup() { [ -n "${TMP_FILE:-}" ] && rm -f -- "$TMP_FILE" || true; }
+trap 'patch_result "$?"; cleanup' EXIT
+trap 'trap - EXIT INT TERM; cleanup; exit 130' INT
+trap 'trap - EXIT INT TERM; cleanup; exit 143' TERM
+
+REF_INIT="${ROOT}/etc/init/cras.conf"
+[ -f "$REF_INIT" ] || REF_INIT="${ROOT}/etc/init/ui.conf"
+
+mkdir -p "${ROOT}/etc/init"
+TMP_FILE=$(mktemp "${ROOT}/etc/init/.bootscripts.conf.tmp.XXXXXX")
+if cat > "$TMP_FILE" <<'BOOTSCRIPTS' && chmod 0644 "$TMP_FILE"
+start on stopped udev-trigger
+
+script
+    umask 022
+    export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+    is_safe_root_dir() {
+        [ -d "$1" ] && [ ! -L "$1" ] || return 1
+        meta=$(stat -c '%u %a' -- "$1" 2>/dev/null || printf '')
+        owner=${meta%% *}
+        perm=${meta#* }
+        [ "$owner" = "0" ] || return 1
+        case "$perm" in
+            ''|*[!0-7]*) return 1 ;;
+        esac
+        perm_oct=$((0${perm}))
+        [ $((perm_oct & 022)) -eq 0 ] || return 1
+        return 0
+    }
+    bs_dir="/mnt/stateful_partition/brunch/bootscripts"
+    is_safe_root_dir /mnt || exit 0
+    is_safe_root_dir /mnt/stateful_partition || exit 0
+    is_safe_root_dir /mnt/stateful_partition/brunch || exit 0
+    is_safe_root_dir "$bs_dir" || exit 0
+
+    for patch in "${bs_dir}"/*.sh; do
+        [ -f "$patch" ] && [ ! -L "$patch" ] || continue
+        owner_perm=$(stat -c '%u %a' -- "$patch" 2>/dev/null || printf '')
+        owner=${owner_perm%% *}
+        perm=${owner_perm#* }
+        [ "$owner" = "0" ] || continue
+        case "$perm" in
+            ''|*[!0-7]*) continue ;;
+        esac
+        perm_oct=$((0${perm}))
+        [ $((perm_oct & 022)) -eq 0 ] || continue
+        /bin/sh -- "$patch" || true
+    done
+end script
+BOOTSCRIPTS
+then
+    set_selinux_ctx "$TMP_FILE" "$REF_INIT" "u:object_r:cros_conf_file:s0"
+    dst_bs="${ROOT}/etc/init/bootscripts.conf"
+    [ ! -L "$dst_bs" ] || rm -f -- "$dst_bs"
+    if mv -f -- "$TMP_FILE" "$dst_bs"; then
+        TMP_FILE=""
+    else
+        rm -f -- "$TMP_FILE" 2>/dev/null || true
+        TMP_FILE=""
+        ret=1
+    fi
+else
+    rm -f -- "$TMP_FILE" 2>/dev/null || true
+    TMP_FILE=""
+    ret=1
+fi
+
+exit "$ret"
