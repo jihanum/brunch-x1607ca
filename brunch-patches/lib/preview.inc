@@ -47,7 +47,14 @@ pack_slice() {
 prepare_preview() (
     pak=$1; payload=$2; work=$3
     export LC_ALL=C
-    for file in "$pak" "$payload"; do [ -s "$file" ] && [ -f "$file" ] && [ ! -L "$file" ] || exit 1; done
+    [ -s "$pak" ] && [ -f "$pak" ] && [ ! -L "$pak" ] || exit 1
+    # The local thumbnail override is separate from the Rex Time of Day DLC.
+    [ ! -L "$payload" ] || exit 1
+    if [ ! -e "$payload" ]; then
+        echo "No local Time of Day override. Keeping Chrome's previews." >&2
+        exit 0
+    fi
+    [ -f "$payload" ] && [ -s "$payload" ] || exit 1
     original=a04512664c84f056c3fe7e9e2bf764332b0009ae4636ffba26aa54036e2e2ee9
     repaired=285705933526292a4d96c4514925cbfa79fc463263a6e850b8e24063d91d4699
     [ "$(sha256sum < "$payload")" = "$repaired  -" ] || exit 1
