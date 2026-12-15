@@ -66,8 +66,35 @@ done
 IFS=$OLD_IFS
 set +f
 
+# On this Arrow Lake build, SurfaceFlinger loses its Venus context on
+# focus changes with Mesa 25. Keep the image's Intel driver for VM renderers.
+# crosvm bind-mounts /usr/share/vulkan as a directory in the render jail.
+keep_vm_vulkan() {
+    driver="$ROOT/usr/lib64/libvulkan_intel.so"
+    icd="$ROOT/usr/share/vulkan/icd.d/intel_icd.x86_64.json"
+    job="$ROOT/etc/init/vm_concierge.conf"
+    [ "$LIVE" = 0 ] && is_asus_x1607ca &&
+        grep -qxF 0x7dd1 "$SYSFS_ROOT/bus/pci/devices/0000:00:02.0/device" || return 0
+    [ -f "$driver" ] && [ ! -L "$driver" ] &&
+        [ "$(sha256sum < "$driver")" = "c1d9396a7352339a5b8c18a99981ed98cb9a55733ad613d05332f1fcb1b9c13c  -" ] &&
+        grep -qF '"/usr/lib64/libvulkan_intel.so"' "$icd" &&
+        [ "$(grep -cx '  set --' "$job")" = 1 ] &&
+        ! grep -qF '/usr/share/brunch-vulkan' "$job" || return 0
+
+    TMP_FILE=$(mktemp /tmp/vm-vulkan.XXXXXXXX)
+    sed 's|/usr/lib64/libvulkan_intel\.so|/usr/share/vulkan/libvulkan_intel.so|' "$icd" > "$TMP_FILE"
+    atomic_install_file "$TMP_FILE" "$ROOT/usr/share/brunch-vulkan/icd.d/intel_icd.x86_64.json" 0644 "" u:object_r:cros_usr_dirs:s0
+    atomic_install_file "$driver" "$ROOT/usr/share/brunch-vulkan/libvulkan_intel.so" 0755 "" u:object_r:cros_system_file:s0
+    sed 's|^  set --$|  set -- -b /usr/share/brunch-vulkan,/usr/share/vulkan|' "$job" > "$TMP_FILE"
+    atomic_install_file "$TMP_FILE" "$job" 0644 "" u:object_r:cros_conf_file:s0
+    rm -f "$TMP_FILE"
+    TMP_FILE=""
+    log_kmsg "brunch: using stock Intel Vulkan for VM renderers"
+}
+
 if [ "$lnl_mesa" -eq 1 ]; then
     log_kmsg "brunch: $0 lnl_mesa enabled"
+    keep_vm_vulkan
     if [ "${FORCE_MESA_EXTRACT:-0}" -ne 1 ] && \
        [ -s "${ROOT}/usr/lib64/libgbm_m.so" ] && \
        [ -L "${ROOT}/usr/lib64/libgallium-25.3.6.so" ] && \
