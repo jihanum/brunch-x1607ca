@@ -52,6 +52,7 @@ if [[ -f $cfg && ! -L $cfg ]]; then
                 saved_options=${line#options=}
                 saved_options=${saved_options#\"}
                 saved_options=${saved_options%\"}
+                saved_options=${saved_options// /,}
                 [[ $saved_options != *[!a-zA-Z0-9_.,=+:/-]* ]] || { echo "Unrecognized options syntax" >&2; exit 1; }
                 ;;
         esac
