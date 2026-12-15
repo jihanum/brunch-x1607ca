@@ -1,8 +1,14 @@
 #!/bin/sh
-# Install an early boot job for Brunch's image-backed root device.
+# Fixes system crash when looking up storage availability on ChromeOS UI.
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 umask 022
+
+IFS= read -r backing_file 2>/dev/null < /sys/block/sdz/loop/backing_file || backing_file=
+case "$backing_file" in
+    /mainroot/*.[iI][mM][gG]) ;;
+    *) printf "%s\n" "Brunch: 48-core-image-storage.sh skipped: no .img backing file" >&2; exit 0 ;;
+esac
 
 root=${TARGET_ROOT:-/roota}
 case "$root" in
@@ -28,27 +34,25 @@ task
 script
     export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 
-    # Brunch uses the partition-scanning loop device sdz (7:4096).
-    # Confirm that the running root is one of its ChromeOS root slots.
     root_dev=$(awk '$4 == "/" && $5 == "/" { print $3 }' /proc/self/mountinfo)
     case "$root_dev" in
         7:4099) partition=sdz3; device_id=7:1003 ;;
         7:4101) partition=sdz5; device_id=7:1005 ;;
         *) exit 0 ;;
     esac
-    [ -f /sys/block/sdz/loop/backing_file ] || exit 0
+    IFS= read -r backing_file 2>/dev/null < /sys/block/sdz/loop/backing_file || exit 0
+    case "$backing_file" in
+        /mainroot/*.[iI][mM][gG]) ;;
+        *) exit 0 ;;
+    esac
     [ "$(readlink -f "/sys/dev/block/$root_dev")" = "/sys/devices/virtual/block/sdz/$partition" ] || exit 0
     [ -b "/dev/$partition" ] && [ ! -L "/dev/$partition" ] || exit 0
     [ "$(stat -c '%t:%T' "/dev/$partition")" = "$device_id" ] || exit 0
 
-    # librootdev checks ACTIVE_ROOT before scanning sysfs. It requires
-    # the relative device basename so it can also resolve the whole disk.
     active=/dev/ACTIVE_ROOT
     if [ -L "$active" ] && [ "$(readlink "$active")" = "$partition" ]; then
         exit 0
     fi
-    # -T prevents writing into a directory. With no -f, ln preserves
-    # any existing entry and safely handles a concurrent creator.
     if ! ln -sT -- "$partition" "$active"; then
         [ -L "$active" ] && [ "$(readlink "$active")" = "$partition" ] && exit 0
         printf '%s\n' 'Brunch: could not publish the active image partition' >&2
