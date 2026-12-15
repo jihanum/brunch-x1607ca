@@ -3,7 +3,7 @@ apply_battery_limit() {
     set_battery_limit=0
     set -f
     OLD_IFS=$IFS
-    IFS=,
+    IFS=",$IFS"
     for opt in $OPTIONS; do
         case "$opt" in
             set-battery-limit|set_battery_limit|set-battery-limit=1|set_battery_limit=1) set_battery_limit=1 ;;
@@ -11,11 +11,12 @@ apply_battery_limit() {
     done
     IFS=$OLD_IFS
 
+    # A space in the EFI options list puts the next flag outside options=.
     cmdline_raw=""
     [ -r "${PROC_ROOT}/cmdline" ] && IFS= read -r cmdline_raw < "${PROC_ROOT}/cmdline" 2>/dev/null || true
     for arg in $cmdline_raw; do
         case "$arg" in
-            set-battery-limit=1|set_battery_limit=1) set_battery_limit=1 ;;
+            set-battery-limit|set_battery_limit|set-battery-limit=1|set_battery_limit=1) set_battery_limit=1 ;;
         esac
     done
     set +f
@@ -114,4 +115,3 @@ INIT
         run_priv rm -f -- "${ROOT}/etc/init/battery-limit.conf"
     fi
 }
-
