@@ -145,6 +145,11 @@ udev_pwr="${WORK_DIR}/99-power-key-force-release.rules"
 cat > "$udev_pwr" <<'PWR_UDEV'
 ACTION=="add|change", SUBSYSTEM=="serio", DRIVERS=="atkbd", TEST=="force_release", RUN+="/lib/udev/brunch-atkbd-powerkey.sh \"$sys$devpath\""
 PWR_UDEV
+if is_asus_x1607ca; then
+    # Shift clears Caps Lock in Ash but not in the virtual console.
+    # Leave the built-in LED to Ash's direct input events.
+    printf '%s\n' 'ACTION=="add", SUBSYSTEM=="leds", KERNEL=="input*::capslock", DRIVERS=="atkbd", ATTR{trigger}=="*[[]kbd-capslock]*", ATTR{trigger}="none"' >> "$udev_pwr"
+fi
 atomic_install_file "$udev_pwr" "${ROOT}/etc/udev/rules.d/99-power-key-force-release.rules" 0644 "${ROOT}/etc/udev/udev.conf" "u:object_r:cros_conf_file:s0"
 
 if [ "$LIVE" -eq 1 ]; then
