@@ -9,14 +9,19 @@ fi
 set -eu
 (set -o pipefail) 2>/dev/null && set -o pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-if [ -d /rootc/patches ]; then ROOTC=/rootc; else ROOTC=/mnt/a; fi
-for trusted in "$ROOTC" "$ROOTC/patches" "$ROOTC/patches/lib" "$ROOTC/patches/lib/common.inc"; do
+# Resolve the executing patch, including when invoked by a relative path.
+[ ! -L "$0" ] || exit 1
+_patch_file=$(readlink -f "$0") || exit 1
+case "$_patch_file" in */patches/*.sh) ;; *) echo "Invalid patch path: $0" >&2; exit 1 ;; esac
+_patch_dir=${_patch_file%/*}
+ROOTC=${_patch_dir%/patches}
+[ -n "$ROOTC" ] && [ "$_patch_dir" = "$ROOTC/patches" ] || exit 1
+for trusted in "$_patch_file" "$ROOTC" "$ROOTC/patches" "$ROOTC/patches/lib" "$ROOTC/patches/lib/common.inc"; do
     [ ! -L "$trusted" ] && case "$(stat -c '%u:%g:%a' "$trusted")" in 0:0:755|0:0:700|0:0:644) true ;; *) false ;; esac ||
         { echo "Untrusted patch path $trusted" >&2; exit 1; }
 done
 . "$ROOTC/patches/lib/common.inc" || exit 1
 
-is_asus_x1607ca || exit 0
 patch_include packages/rex-assets.inc || exit 1
 DONOR_CACHE="${ROOTC}/packages/cbplus-donor"
 SPLASH_CACHE="${ROOTC}/packages/cbplus-bootsplash"
@@ -208,6 +213,126 @@ ACTEOF
 }
 
 patch_include lib/studio-mic.inc || exit 1
+configure_base_chrome_dev() {
+    ensure_workdir
+    acpi_power_button=0
+    acpi_power_button_sleep=0
+    force_tablet_mode=0
+    if has_opt "acpi_power_button"; then acpi_power_button=1; fi
+    if has_opt "acpi_power_button_sleep"; then acpi_power_button_sleep=1; fi
+    if has_opt "force_tablet_mode"; then force_tablet_mode=1; fi
+
+    lnl_mesa=0
+    for dev in "${SYSFS_ROOT}/bus/pci/devices/"*; do
+        [ -r "${dev}/vendor" ] && [ -r "${dev}/device" ] || continue
+        IFS= read -r vendor < "${dev}/vendor" 2>/dev/null || vendor=""
+        [ "$vendor" = "0x8086" ] || continue
+        if [ -r "${dev}/class" ]; then
+            IFS= read -r pclass < "${dev}/class" 2>/dev/null || pclass=""
+            case "$pclass" in 0x03*) ;; *) continue ;; esac
+        fi
+        IFS= read -r device < "${dev}/device" 2>/dev/null || device=""
+        case "$device" in
+            0x6420|0x64a0|0x64b0|0x6480|0x7dd1|0x7d51|0x7d41|0x7d67) lnl_mesa=1 ;;
+        esac
+    done
+    has_opt "lnl_mesa" && lnl_mesa=1
+    has_opt "no_lnl_mesa" && lnl_mesa=0
+
+    legacy_power_button=0
+    board_name=$(cat "${SYSFS_ROOT}/class/dmi/id/board_name" 2>/dev/null || true)
+    if [ "$acpi_power_button" -eq 1 ] || [ "$acpi_power_button_sleep" -eq 1 ] ||
+       { [ "$board_name" = X1607CA ] && [ "$force_tablet_mode" -eq 0 ]; }; then
+        legacy_power_button=1
+    fi
+    if [ "$legacy_power_button" -eq 1 ]; then
+        PM_BASE="${ROOT}/usr/share/power_manager"
+        PM_DIR="${PM_BASE}/board_specific"
+        if [ ! -L "$PM_BASE" ] && [ ! -L "$PM_DIR" ]; then
+            tmp_lpb="${WORK_DIR}/legacy_power_button"
+            printf '1\n' > "$tmp_lpb"
+            atomic_install_file "$tmp_lpb" "${PM_DIR}/legacy_power_button" 0644 "$PM_DIR" "u:object_r:cros_usr_dirs:s0"
+        fi
+    fi
+
+    CHROME_DEV="${ROOT}/etc/chrome_dev.conf"
+    if [ -L "$CHROME_DEV" ]; then
+        printf 'ERROR: Refusing symlink %s\n' "$CHROME_DEV" >&2
+        mark_err 8
+        return 1
+    fi
+
+    custom_lines=""
+    if [ -f "$CHROME_DEV" ]; then
+        custom_lines=$(awk '
+            /^# --- (PATCH[0-9][0-9]_[A-Z0-9_]+|MESA_LNL|CBX_PATCH|BRUNCH_CONSOLIDATED)_(START|END) ---$/ {
+                skip = ($0 ~ /_START ---$/) ? 1 : 0
+                next
+            }
+            skip { next }
+            /^[[:space:]]*(#|$)/ { next }
+            /^--ash-debug-shortcuts$/ { next }
+            /^--gpu-sandbox-failures-fatal=no$/ { next }
+            /^--enable-hardware-overlays=/ { next }
+            /^--aura-legacy-power-button$/ { next }
+            /^--force-tablet-power-button$/ { next }
+            /^--arc-block-keymint$/ { next }
+            /^--feature-management-(level|max-level|scope)=/ { next }
+            /^--mahi-restrictions-override$/ { next }
+            /^--ignore-gpu-blocklist$/ { next }
+            /^--enable-gpu-rasterization$/ { next }
+            /^--enable-zero-copy$/ { next }
+            /^--enable-native-gpu-memory-buffers$/ { next }
+            /^--use-vulkan=/ { next }
+            /^--gr-context-type=/ { next }
+            /^--disable-vulkan-surface$/ { next }
+            /^--enable-skia-graphite$/ { next }
+            /^--use-angle=gl$/ { next }
+            /^--use-cmd-decoder=passthrough$/ { next }
+            /^--disable-gpu-sandbox$/ { next }
+            /^--enable-features=/ { next }
+            /^--disable-features=/ { next }
+            { print }
+        ' "$CHROME_DEV")
+    fi
+
+    tmp_conf="${WORK_DIR}/chrome_dev.conf"
+    {
+        printf '# --- BRUNCH_CONSOLIDATED_START ---\n'
+        printf '%s\n' '--ash-debug-shortcuts'
+        if [ "$legacy_power_button" -eq 1 ]; then
+            printf '%s\n' '--aura-legacy-power-button'
+        fi
+        if ! is_asus_x1607ca 2>/dev/null; then
+            printf '%s\n' '--gpu-sandbox-failures-fatal=no'
+            if has_opt "disable_gpu_sandbox"; then
+                printf '%s\n' '--disable-gpu-sandbox'
+            fi
+        fi
+        if [ "$lnl_mesa" -eq 1 ] && [ "$EXPERIMENTAL_COMP" -eq 0 ]; then
+            printf '%s\n' '--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE'
+        else
+            printf '%s\n' '--enable-hardware-overlays=single-fullscreen,single-on-top'
+            printf '%s\n' '--enable-gpu-rasterization' '--enable-zero-copy'
+            printf '%s\n' '--enable-native-gpu-memory-buffers'
+            printf '%s\n' '--gr-context-type=gl' '--disable-vulkan-surface'
+            if [ "$lnl_mesa" -eq 1 ]; then
+                printf '%s\n' '--use-angle=gl' '--use-cmd-decoder=passthrough'
+            fi
+            printf '%s\n' '--disable-features=VulkanFromANGLE,DefaultANGLEVulkan,RawDraw,SkiaGraphite,TreesInViz'
+        fi
+        printf '# --- BRUNCH_CONSOLIDATED_END ---\n'
+        if [ -n "$custom_lines" ]; then
+            printf '%s\n' "$custom_lines"
+        fi
+    } > "$tmp_conf"
+
+    REF_INIT="${ROOT}/etc/init/cras.conf"
+    [ -f "$REF_INIT" ] || REF_INIT="${ROOT}/etc/init/ui.conf"
+    [ -f "$REF_INIT" ] || REF_INIT=""
+    atomic_install_file "$tmp_conf" "$CHROME_DEV" 0644 "$REF_INIT" "u:object_r:cros_conf_file:s0"
+}
+
 configure_chrome_dev_and_ui() {
     ensure_workdir
     acpi_power_button=0
@@ -388,6 +513,18 @@ if [ "$LIVE" -eq 1 ]; then
     fi
 fi
 
+if ! is_asus_x1607ca 2>/dev/null; then
+    PATCH_STEP="base Chrome UI/GPU flags"
+    configure_base_chrome_dev
+    if [ "$LIVE" -eq 1 ]; then
+        run_tests || mark_err 16
+    fi
+    if [ "$ret" -eq 0 ]; then
+        patch_skip "not X1607CA (applied base Chrome UI/GPU flags)"
+    fi
+    exit "$ret"
+fi
+
 if [ -n "$DONOR_BIN" ] || [ "$FETCH_DLCS" -eq 1 ]; then
     [ "$LIVE" = 1 ] || exit 1
     if [ -n "$DONOR_BIN" ]; then
@@ -398,6 +535,9 @@ if [ -n "$DONOR_BIN" ] || [ "$FETCH_DLCS" -eq 1 ]; then
 fi
 platform=$(sed -n 's/^CHROMEOS_RELEASE_VERSION=//p' "$ROOT/etc/lsb-release")
 if rex_unprovisioned "$ROOTC" "$platform"; then
+    PATCH_STEP="base Chrome UI/GPU flags"
+    configure_base_chrome_dev
+    [ "$ret" -eq 0 ] || exit "$ret"
     patch_skip "Plus features deferred. Run sudo update --rex-lib and reboot."
 fi
 DONOR_CACHE=$(rex_bundle "$ROOTC/packages" "$platform" plus) ||
